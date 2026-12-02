@@ -49,9 +49,9 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'bmp', 'tiff', 'webp'}
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MB
 
-# Keep MONGO_URI in env for safety; fallback if needed (encoded password assumed)
-MONGO_URI = os.environ.get('MONGO_URI',
-                           'mongodb+srv://venkateshsharma:Vvs%402005@cluster0.ie4uxy6.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0')
+# MongoDB connection string comes only from the environment (see .env.example).
+# With no MONGO_URI set, the app falls back to in-memory storage.
+MONGO_URI = os.environ.get('MONGO_URI', '')
 
 # Connection retry settings
 MONGO_CONN_RETRIES = int(os.environ.get('MONGO_CONN_RETRIES', '4'))
