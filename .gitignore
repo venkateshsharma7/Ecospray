@@ -4,3 +4,7 @@ venv/
 uploads/
 *.pyc
 *.sqlite3
+models/*.pt
+!models/plant_disease_efficientnet_b0.pt
+models/*.onnx
+data/

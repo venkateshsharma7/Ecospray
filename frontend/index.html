@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#061a15">
+  <meta name="description" content="EcoSpray — intelligent plant-health screening for better field decisions.">
+  <title>EcoSpray — Plant intelligence, made actionable</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="noise"></div>
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="EcoSpray home"><span class="brand-mark">E</span><span>EcoSpray</span></a>
+    <nav><a href="#scan">Scan leaf</a><a href="#intelligence">Intelligence</a><a href="#history">Field log</a></nav>
+    <span id="api-status" class="status"><i></i> Checking system</span>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow">PRECISION CROP CARE <span></span> AI-ASSISTED</p>
+        <h1>See what your<br><em>plants</em> are saying.</h1>
+        <p class="hero-text">A focused field companion that turns a clear leaf photo into practical plant-health insight in seconds.</p>
+        <a class="button button-primary" href="#scan">Run a field scan <b>↓</b></a>
+        <div class="hero-proof"><div class="proof-number">38</div><div>PlantVillage disease<br>classes recognised</div><div class="proof-line"></div><div><strong>99.76%</strong><br>recorded validation accuracy</div></div>
+      </div>
+      <div class="hero-art" aria-hidden="true"><div class="orb orb-one"></div><div class="orb orb-two"></div><div class="leaf leaf-a"></div><div class="leaf leaf-b"></div><div class="leaf leaf-c"></div><div class="scan-grid"></div><div class="scan-tag tag-one">LIVE DIAGNOSIS</div><div class="scan-tag tag-two">FIELD READY</div></div>
+    </section>
+
+    <section id="scan" class="scan-section section-wrap">
+      <div class="section-heading"><p class="eyebrow">01 / DIAGNOSE</p><h2>Start with a leaf.</h2><p>Upload a well-lit, close image of one leaf. EcoSpray combines visual screening with plant-disease classification.</p></div>
+      <div class="scan-layout">
+        <form id="scan-form" class="drop-card" novalidate>
+          <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff" hidden>
+          <div id="drop-zone" class="drop-zone" role="button" tabindex="0">
+            <div class="upload-icon">↑</div><h3 id="upload-title">Drop a leaf photo here</h3><p id="upload-note">or click to browse · JPG, PNG, WEBP up to 10 MB</p>
+            <img id="preview" alt="Selected leaf preview">
+          </div>
+          <div class="field-grid"><label>Field area <input id="area" type="number" min="1" value="100"><small>m²</small></label><label>Application <select id="mode"><option value="knapsack">Knapsack · 15 L</option><option value="sprayer">Power sprayer</option></select></label></div>
+          <button id="scan-button" class="button button-primary button-wide" type="submit">Analyze plant health <span>→</span></button>
+          <p id="form-message" class="form-message" role="status"></p>
+        </form>
+        <article class="result-card" aria-live="polite"><div class="result-top"><span class="eyebrow">LATEST ASSESSMENT</span><span id="result-source" class="source-pill">Awaiting scan</span></div><div class="result-main"><div class="severity-ring"><svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="52"></circle><circle id="severity-arc" cx="60" cy="60" r="52"></circle></svg><strong id="severity-value">—</strong><small>severity</small></div><div><p class="label">Primary finding</p><h3 id="disease-value">No result yet</h3><p id="result-description">Your field assessment will appear here.</p></div></div><div id="probabilities" class="probabilities"><p class="label">Confidence distribution</p><div class="empty-bars">Upload an image to generate a diagnosis.</div></div></article>
+      </div>
+    </section>
+
+    <section id="intelligence" class="dark-section"><div class="section-wrap intelligence-grid"><div><p class="eyebrow">02 / ACT</p><h2>Measured guidance.<br><em>Not guesswork.</em></h2><p>Recommendations translate observed severity into a practical planning range. They are advisory only—always check the product label and local guidance.</p></div><div class="recommendation"><div class="recommendation-head"><span>SPRAY PLAN</span><span id="tier">—</span></div><p id="recommendation-summary">Run a field scan to calculate a severity-aware plan.</p><div class="metrics"><div><b id="water">—</b><small>water volume</small></div><div><b id="dose">—</b><small>dose / litre</small></div><div><b id="total">—</b><small>total concentrate</small></div></div><p class="safety">For planning support only. Follow the label, crop guidance, PPE requirements, and local regulations.</p></div></div></section>
+
+    <section id="history" class="history-section section-wrap"><div class="history-heading"><div><p class="eyebrow">03 / OBSERVE</p><h2>Your field log.</h2></div><div class="stat-block"><span id="total-upload">0</span><small>scans recorded</small></div><div class="stat-block"><span id="average-severity">0%</span><small>average severity</small></div></div><div id="history-list" class="history-list"><div class="history-empty">Your completed scans will collect here.</div></div></section>
+  </main>
+  <footer><span>© <span id="year"></span> EcoSpray</span><span>Plant intelligence, made actionable.</span></footer>
+  <script src="config.js"></script><script src="app.js"></script>
+</body>
+</html>

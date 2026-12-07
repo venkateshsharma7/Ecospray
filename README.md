@@ -1,13 +1,13 @@
 # EcoSpray
 
-Image-based pest-damage detection and pesticide dosage recommendation for crops.
+Image-based pest-damage estimation and advisory spray-mixing guidance for crops.
 
-Upload a photo of a leaf, and EcoSpray estimates how much of it is damaged, scores the severity, and recommends a pesticide quantity for the field area and spraying method you choose. A live dashboard tracks severity across uploads.
+Upload a photo of a leaf, and EcoSpray estimates how much of the detected leaf region is damaged, scores the severity, and provides an advisory mixing estimate for the field area and spraying method you choose. A live dashboard tracks results across uploads.
 
 ## How it works
 
 1. **Upload**: `POST /upload` accepts a leaf image (max 10 MB).
-2. **Analyse**: OpenCV colour masks in HSV space measure three kinds of damage as a share of leaf pixels:
+2. **Analyse**: OpenCV isolates the largest saturated leaf-like region, then mutually exclusive HSV masks measure three kinds of damage as a share of leaf pixels:
    - chewing damage (holes)
    - sucking damage (yellow spots)
    - discoloration (brown patches)
@@ -15,7 +15,7 @@ Upload a photo of a leaf, and EcoSpray estimates how much of it is damaged, scor
 4. **Recommend**: `GET /pesticide-recommendation?area=<m²>&mode=knapsack|sprayer` turns the latest severity into a dosage.
 5. **Track**: Results are stored in MongoDB and served to the dashboard via `/dashboard-data`, `/stats` and `/history`.
 
-If MongoDB is not configured, the app runs with in-memory storage.
+Without MongoDB, local development uses process-local memory. Do not use that mode in a multi-worker deployment: results can differ between workers and disappear after restart. The included Procfile requires MongoDB for writes.
 
 ## Tech stack
 
@@ -31,9 +31,11 @@ If MongoDB is not configured, the app runs with in-memory storage.
 
 ```bash
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+# Windows PowerShell: .\venv\Scripts\Activate.ps1
+# macOS/Linux: source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env            # optional: add your MongoDB URI
+copy .env.example .env           # macOS/Linux: cp .env.example .env
+# Add MONGO_URI to .env for persistent local storage.
 python app.py
 ```
 
@@ -50,6 +52,25 @@ Open http://localhost:5000.
 | GET | `/stats` · `/history` | Aggregate stats and past analyses |
 | GET | `/health` | Health check |
 
-## Limitations
+## Configuration and deployment
 
-Damage detection uses colour thresholds, not a trained model, so lighting and leaf colour affect the results. A natural next step is a CNN trained on a labelled leaf-disease dataset.
+- `.env` is loaded automatically for local development; platform environment variables take precedence.
+- `MONGO_URI` enables persistence. Set `REQUIRE_MONGO=true` in production so data is never silently split across Gunicorn workers or lost after a restart.
+- CORS is same-origin by default. For a separately hosted frontend, set `CORS_ALLOWED_ORIGINS` to an explicit comma-separated allowlist.
+- Uploads are limited to 10 MB and `MAX_IMAGE_PIXELS` (20,000,000 by default). Images remain in `uploads/`; configure durable storage and a retention policy before a public deployment.
+
+## Train the disease model
+
+EcoSpray includes a transfer-learning pipeline for an EfficientNet-B0 classifier. It accepts any `ImageFolder`-format dataset: the dataset root must contain one subdirectory per crop/disease class. PlantVillage's colour image directory is a suitable initial dataset.
+
+```bash
+# Place/download a labelled dataset outside source control, for example:
+# data/PlantVillage/color/<class name>/<image>.jpg
+python train_disease_model.py --data-dir data/PlantVillage/color --epochs 12
+```
+
+The script downloads the pretrained EfficientNet weights on its first run, uses CUDA when available, and writes `models/plant_disease_efficientnet_b0.pt`. On the next app start, `/upload` returns the model's top disease predictions when confidence meets `ML_CONFIDENCE_THRESHOLD`; otherwise it transparently falls back to the existing damage heuristic. The `/health` response reports whether the checkpoint is configured and loaded.
+
+## Limitations and safety
+
+Damage detection uses colour thresholds, not a trained model, so lighting, framing, and leaf colour affect results. It is an estimate, not a diagnosis. Pesticide amounts are generic planning values and must be checked against the product label, target crop/pest, and local regulations before use. A natural next step is a CNN or segmentation model trained on labelled leaf-disease data.

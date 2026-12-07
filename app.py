@@ -9,7 +9,7 @@
 #
 # Make sure to add `certifi` to requirements.txt and set MONGO_URI in the env on your host.
 
-from flask import Flask, request, jsonify, render_template, send_from_directory, abort, Response
+from flask import Flask, request, jsonify, render_template, send_from_directory, abort
 from werkzeug.utils import secure_filename
 import os
 from datetime import datetime, timezone
@@ -20,9 +20,10 @@ from PIL import Image
 import math
 import time
 from threading import Lock
-from urllib.parse import quote_plus
 import ssl
 import sys
+
+from dotenv import load_dotenv
 
 # Optional pymongo
 try:
@@ -44,10 +45,33 @@ except Exception:
 
 # ----- Config -----
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+# Load a local development configuration without overriding environment variables
+# supplied by the deployment platform.
+load_dotenv(os.path.join(BASE_DIR, '.env'))
+
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'bmp', 'tiff', 'webp'}
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MB
+MAX_IMAGE_PIXELS = int(os.environ.get('MAX_IMAGE_PIXELS', '20000000'))
+MAX_AREA_M2 = float(os.environ.get('MAX_AREA_M2', '10000000'))
+ML_MODEL_PATH = os.environ.get(
+    'ML_MODEL_PATH', os.path.join(BASE_DIR, 'models', 'plant_disease_efficientnet_b0.pt')
+)
+if not os.path.isabs(ML_MODEL_PATH):
+    ML_MODEL_PATH = os.path.join(BASE_DIR, ML_MODEL_PATH)
+ML_CONFIDENCE_THRESHOLD = float(os.environ.get('ML_CONFIDENCE_THRESHOLD', '55'))
+ENVIRONMENT = os.environ.get('FLASK_ENV', 'development').lower()
+REQUIRE_MONGO = os.environ.get(
+    'REQUIRE_MONGO', 'true' if ENVIRONMENT == 'production' else 'false'
+).lower() in {'1', 'true', 'yes'}
+
+# CORS is disabled by default because the dashboard is served from this app.
+# Set CORS_ALLOWED_ORIGINS to a comma-separated allowlist for an external UI.
+CORS_ALLOWED_ORIGINS = {
+    origin.strip() for origin in os.environ.get('CORS_ALLOWED_ORIGINS', '').split(',')
+    if origin.strip()
+}
 
 # MongoDB connection string comes only from the environment (see .env.example).
 # With no MONGO_URI set, the app falls back to in-memory storage.
@@ -64,12 +88,14 @@ app = Flask(__name__, template_folder='templates')
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['MAX_CONTENT_LENGTH'] = MAX_CONTENT_LENGTH
 
-# Allow CORS for IoT/demo (restrict in production)
 @app.after_request
 def add_cors_headers(response):
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    origin = request.headers.get('Origin')
+    if origin and origin in CORS_ALLOWED_ORIGINS:
+        response.headers['Access-Control-Allow-Origin'] = origin
+        response.headers['Vary'] = 'Origin'
+        response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
     return response
 
 logging.basicConfig(level=logging.INFO)
@@ -80,6 +106,9 @@ in_memory_data = []
 client = None
 collection = None
 use_mongo = False
+ml_classifier = None
+ml_model_load_attempted = False
+ml_model_error = None
 
 def log_runtime_ssl_info():
     try:
@@ -98,7 +127,11 @@ def init_mongo_connection():
     """
     global client, collection, use_mongo
     if not mongo_available or not MONGO_URI:
-        logger.info("MongoDB not configured or pymongo not installed; using in-memory storage.")
+        message = "MongoDB not configured or pymongo not installed; using in-memory storage."
+        if REQUIRE_MONGO:
+            logger.error("%s Set MONGO_URI before serving production traffic.", message)
+        else:
+            logger.info(message)
         use_mongo = False
         return
 
@@ -143,7 +176,10 @@ def init_mongo_connection():
                 time.sleep(backoff)
                 backoff *= 2  # exponential
             else:
-                logger.exception("MongoDB connection failed after %d attempts. Falling back to in-memory.", MONGO_CONN_RETRIES)
+                if REQUIRE_MONGO:
+                    logger.exception("MongoDB connection failed after %d attempts; writes will be unavailable.", MONGO_CONN_RETRIES)
+                else:
+                    logger.exception("MongoDB connection failed after %d attempts. Falling back to in-memory.", MONGO_CONN_RETRIES)
                 use_mongo = False
                 client = None
                 collection = None
@@ -186,6 +222,62 @@ def load_image(filepath):
             img = None
     return img
 
+def predict_with_disease_model(img):
+    """Use the trained classifier when available; otherwise return None safely."""
+    global ml_classifier, ml_model_load_attempted, ml_model_error
+    if not ml_model_load_attempted:
+        ml_model_load_attempted = True
+        try:
+            from ml_model import PlantDiseaseClassifier
+            ml_classifier = PlantDiseaseClassifier.load(ML_MODEL_PATH)
+            ml_model_error = None
+            logger.info("Plant disease model loaded from %s", ML_MODEL_PATH)
+        except Exception as exc:
+            ml_classifier = None
+            ml_model_error = str(exc)
+            logger.info("Plant disease model unavailable; using heuristic fallback: %s", exc)
+    if ml_classifier is None:
+        return None
+    try:
+        prediction = ml_classifier.predict_bgr(img)
+        if prediction['confidence'] < ML_CONFIDENCE_THRESHOLD:
+            return None
+        return prediction
+    except Exception as exc:
+        logger.exception("Disease model inference failed; using heuristic fallback: %s", exc)
+        return None
+
+def parse_area(value, default=100.0):
+    """Return a safe field area in square metres or raise ValueError."""
+    if value is None or value == '':
+        return default
+    try:
+        area = float(value)
+    except (TypeError, ValueError):
+        raise ValueError('area must be a number in square metres')
+    if not math.isfinite(area) or not 1.0 <= area <= MAX_AREA_M2:
+        raise ValueError(f'area must be between 1 and {MAX_AREA_M2:g} square metres')
+    return area
+
+def largest_leaf_mask(hsv):
+    """Approximate the leaf as the largest saturated, non-dark object.
+
+    Filling the external contour deliberately includes internal holes so they can
+    be measured as chewing damage, while excluding most backgrounds and shadows.
+    """
+    candidate = cv2.inRange(hsv, np.array([0, 25, 30]), np.array([180, 255, 255]))
+    kernel = np.ones((5, 5), np.uint8)
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(candidate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return np.zeros(hsv.shape[:2], dtype=np.uint8)
+    contour = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(contour) < 100:
+        return np.zeros(hsv.shape[:2], dtype=np.uint8)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    cv2.drawContours(mask, [contour], -1, 255, thickness=cv2.FILLED)
+    return mask
+
 # ----- Image analysis & prediction (pest damage heuristic) -----
 def analyze_pest_damage(img):
     """
@@ -212,32 +304,35 @@ def analyze_pest_damage(img):
             "total_area": 0,
         }
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    leaf_mask = largest_leaf_mask(hsv)
+    leaf_pixels = int(np.count_nonzero(leaf_mask))
+    if leaf_pixels == 0:
+        # A photo with no usable leaf should not be labelled healthy.
+        return {
+            "severity": 0, "chewing_damage_pct": 0.0, "sucking_damage_pct": 0.0,
+            "discoloration_pct": 0.0, "galls_pct": 0.0, "sticky_residue_pct": 0.0,
+            "infected_area": 0, "total_area": 0,
+        }
 
-    # Chewing damage approximation: dark/black holes (low brightness)
-    lower_hole = np.array([0, 0, 0])
-    upper_hole = np.array([180, 255, 50])
-    mask_hole = cv2.inRange(hsv, lower_hole, upper_hole)
-    chewing_pixels = int(np.count_nonzero(mask_hole))
+    # Make the categories mutually exclusive: a pixel contributes to severity once.
+    hole_mask = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 50]))
+    yellow_mask = cv2.inRange(hsv, np.array([20, 40, 40]), np.array([40, 255, 255]))
+    brown_mask = cv2.inRange(hsv, np.array([5, 50, 20]), np.array([19, 255, 200]))
+    hole_mask = cv2.bitwise_and(hole_mask, leaf_mask)
+    yellow_mask = cv2.bitwise_and(yellow_mask, leaf_mask)
+    brown_mask = cv2.bitwise_and(brown_mask, leaf_mask)
+    yellow_mask = cv2.bitwise_and(yellow_mask, cv2.bitwise_not(hole_mask))
+    brown_mask = cv2.bitwise_and(brown_mask, cv2.bitwise_not(cv2.bitwise_or(hole_mask, yellow_mask)))
 
-    # Sucking damage approximation: yellow spots (yellow color range)
-    lower_yellow = np.array([15, 40, 40])
-    upper_yellow = np.array([40, 255, 255])
-    mask_yellow = cv2.inRange(hsv, lower_yellow, upper_yellow)
-    sucking_pixels = int(np.count_nonzero(mask_yellow))
+    chewing_pixels = int(np.count_nonzero(hole_mask))
+    sucking_pixels = int(np.count_nonzero(yellow_mask))
+    discoloration_pixels = int(np.count_nonzero(brown_mask))
+    infected_pixels = chewing_pixels + sucking_pixels + discoloration_pixels
+    severity = min(100, round((infected_pixels / leaf_pixels) * 100))
 
-    # Discoloration approximation: brown patches
-    lower_brown = np.array([5, 50, 20])
-    upper_brown = np.array([25, 255, 200])
-    mask_brown = cv2.inRange(hsv, lower_brown, upper_brown)
-    discoloration_pixels = int(np.count_nonzero(mask_brown))
-
-    total_pixels = img.shape[0] * img.shape[1]
-
-    severity = int(((chewing_pixels + sucking_pixels + discoloration_pixels) / total_pixels) * 100) if total_pixels > 0 else 0
-
-    chewing_pct = (chewing_pixels / total_pixels) * 100 if total_pixels > 0 else 0.0
-    sucking_pct = (sucking_pixels / total_pixels) * 100 if total_pixels > 0 else 0.0
-    discoloration_pct = (discoloration_pixels / total_pixels) * 100 if total_pixels > 0 else 0.0
+    chewing_pct = (chewing_pixels / leaf_pixels) * 100
+    sucking_pct = (sucking_pixels / leaf_pixels) * 100
+    discoloration_pct = (discoloration_pixels / leaf_pixels) * 100
 
     # Galls and sticky residue detection placeholders (set to 0.0)
     galls_pct = 0.0
@@ -250,12 +345,13 @@ def analyze_pest_damage(img):
         "discoloration_pct": round(discoloration_pct, 2),
         "galls_pct": galls_pct,
         "sticky_residue_pct": sticky_residue_pct,
-        "infected_area": chewing_pixels + sucking_pixels + discoloration_pixels,
-        "total_area": total_pixels,
+        "infected_area": infected_pixels,
+        "total_area": leaf_pixels,
     }
 
 def softmax(scores):
-    exps = [math.exp(s) for s in scores]
+    highest = max(scores)
+    exps = [math.exp(s - highest) for s in scores]
     s = sum(exps)
     if s == 0:
         return [0.0 for _ in scores]
@@ -344,6 +440,8 @@ def compute_pesticide_recommendation(severity, area_m2=100.0, mode="knapsack"):
     return {
         "area_m2": round(area, 3),
         "mode": mode,
+        "advisory_only": True,
+        "safety_notice": "Verify the product label, crop/pest suitability, and local regulations before application.",
         "tier": plan['tier'],
         "summary": plan['summary'],
         "water_l_min": round(water_min, 3),
@@ -364,6 +462,10 @@ last_result = {
     "severity": 0,
     "disease": "None",
     "probabilities": {},
+    "damage_type": "None",
+    "damage_probabilities": {},
+    "model_prediction": None,
+    "prediction_source": "heuristic_fallback",
     "chewing_damage_pct": 0.0,
     "sucking_damage_pct": 0.0,
     "discoloration_pct": 0.0,
@@ -431,9 +533,10 @@ def dashboard_data():
 
         return jsonify(payload)
 
-# debug route to inspect runtime OpenSSL / Python version (temporary)
 @app.route('/_debug_ssl', methods=['GET'])
 def _debug_ssl():
+    if os.environ.get('ENABLE_DEBUG_ROUTES', '').lower() not in {'1', 'true', 'yes'}:
+        abort(404)
     try:
         info = {
             "python_version": sys.version,
@@ -477,6 +580,16 @@ def upload():
     if not allowed_file(file.filename):
         allowed = ','.join(sorted(ALLOWED_EXTENSIONS))
         return jsonify({'error': f'File extension not allowed. Allowed: {allowed}'}), 400
+    if file.mimetype and not file.mimetype.startswith('image/'):
+        return jsonify({'error': 'Uploaded content must be an image'}), 400
+    if REQUIRE_MONGO and not use_mongo:
+        return jsonify({'error': 'Persistent storage is unavailable; upload was not accepted'}), 503
+
+    try:
+        area_val = parse_area(area)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    mode_val = mode if mode in ('knapsack', 'sprayer') else 'knapsack'
 
     filename = safe_filename_with_ts(file.filename)
     filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
@@ -494,17 +607,35 @@ def upload():
         except Exception:
             pass
         return jsonify({'error': 'Invalid or unreadable image format'}), 400
+    if img.shape[0] * img.shape[1] > MAX_IMAGE_PIXELS:
+        try:
+            os.remove(filepath)
+        except OSError:
+            pass
+        return jsonify({'error': f'Image is too large; limit is {MAX_IMAGE_PIXELS} pixels'}), 400
 
     # Analyze pest damage in image
     analysis = analyze_pest_damage(img)
+    if analysis['total_area'] == 0:
+        try:
+            os.remove(filepath)
+        except OSError:
+            pass
+        return jsonify({'error': 'No leaf-like region detected; use a clear photo with one leaf'}), 400
     severity = int(analysis['severity'])
-    predicted, probs = predict_pest_damage_with_probs(analysis)
+    damage_type, damage_probabilities = predict_pest_damage_with_probs(analysis)
+    model_prediction = predict_with_disease_model(img)
+    if model_prediction:
+        predicted = model_prediction['label']
+        probs = {item['label']: item['confidence'] for item in model_prediction['top_predictions']}
+        prediction_source = 'efficientnet_b0'
+    else:
+        predicted = damage_type
+        probs = damage_probabilities
+        prediction_source = 'heuristic_fallback'
 
     # server-set ISO timestamp in UTC (authoritative)
     timestamp = datetime.utcnow().replace(tzinfo=timezone.utc).isoformat()
-
-    area_val = float(area) if area is not None else 100.0
-    mode_val = mode if mode in ('knapsack', 'sprayer') else 'knapsack'
 
     pesticide_reco = compute_pesticide_recommendation(severity, area_val, mode_val)
 
@@ -513,6 +644,10 @@ def upload():
         "severity": severity,
         "disease": predicted,
         "probabilities": probs,
+        "damage_type": damage_type,
+        "damage_probabilities": damage_probabilities,
+        "model_prediction": model_prediction,
+        "prediction_source": prediction_source,
         "chewing_damage_pct": analysis['chewing_damage_pct'],
         "sucking_damage_pct": analysis['sucking_damage_pct'],
         "discoloration_pct": analysis['discoloration_pct'],
@@ -537,7 +672,9 @@ def upload():
             in_memory_data.append(record)
             authoritative = record
     except Exception as e:
-        logger.exception("Persistence failed; storing in-memory fallback. Error: %s", e)
+        logger.exception("Persistence failed. Error: %s", e)
+        if REQUIRE_MONGO:
+            return jsonify({'error': 'Persistent storage failed; upload was not saved'}), 503
         in_memory_data.append(record)
         authoritative = record
 
@@ -546,6 +683,10 @@ def upload():
         "severity": authoritative.get("severity", severity),
         "disease": authoritative.get("disease", predicted),
         "probabilities": authoritative.get("probabilities", probs),
+        "damage_type": authoritative.get("damage_type", damage_type),
+        "damage_probabilities": authoritative.get("damage_probabilities", damage_probabilities),
+        "model_prediction": authoritative.get("model_prediction", model_prediction),
+        "prediction_source": authoritative.get("prediction_source", prediction_source),
         "chewing_damage_pct": authoritative.get("chewing_damage_pct", analysis['chewing_damage_pct']),
         "sucking_damage_pct": authoritative.get("sucking_damage_pct", analysis['sucking_damage_pct']),
         "discoloration_pct": authoritative.get("discoloration_pct", analysis['discoloration_pct']),
@@ -562,6 +703,10 @@ def upload():
         "severity": last_result["severity"],
         "disease": last_result["disease"],
         "probabilities": last_result["probabilities"],
+        "damage_type": last_result["damage_type"],
+        "damage_probabilities": last_result["damage_probabilities"],
+        "model_prediction": last_result["model_prediction"],
+        "prediction_source": last_result["prediction_source"],
         "chewing_damage_pct": last_result["chewing_damage_pct"],
         "sucking_damage_pct": last_result["sucking_damage_pct"],
         "discoloration_pct": last_result["discoloration_pct"],
@@ -593,9 +738,9 @@ def pesticide_recommendation():
     - mode: knapsack | sprayer (default knapsack)
     """
     try:
-        area = float(request.args.get('area', 100.0))
-    except Exception:
-        area = 100.0
+        area = parse_area(request.args.get('area'))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     mode = request.args.get('mode', 'knapsack')
     if mode not in ('knapsack', 'sprayer'):
         mode = 'knapsack'
@@ -687,7 +832,18 @@ def history():
 
 @app.route('/health', methods=['GET'])
 def health():
-    return jsonify({"status": "ok", "use_mongo": use_mongo})
+    status = "ok" if use_mongo or not REQUIRE_MONGO else "degraded"
+    return jsonify({
+        "status": status,
+        "use_mongo": use_mongo,
+        "persistent_storage_required": REQUIRE_MONGO,
+        "ml_model_configured": os.path.isfile(ML_MODEL_PATH),
+        "ml_model_loaded": ml_classifier is not None,
+    })
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({'error': 'Upload exceeds the 10 MB size limit'}), 413
 
 if __name__ == '__main__':
     # IMPORTANT: set debug=False in production

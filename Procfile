@@ -1,1 +1,1 @@
-web: gunicorn --workers 3 --threads 2 --bind 0.0.0.0:$PORT app:app
+web: REQUIRE_MONGO=true gunicorn --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT app:app
