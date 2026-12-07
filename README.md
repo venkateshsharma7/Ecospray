@@ -1,6 +1,10 @@
 # EcoSpray
 
-Image-based pest-damage estimation and advisory spray-mixing guidance for crops.
+Plant-health analysis and advisory spray-planning for crops.
+
+**Live app:** [ecospray-plant-health.netlify.app](https://ecospray-plant-health.netlify.app/) · **API:** [ecospray.onrender.com](https://ecospray.onrender.com)
+
+EcoSpray now combines an EfficientNet-B0 leaf-disease classifier (38 PlantVillage classes; recorded validation accuracy 99.76%) with visual damage screening and practical field-planning guidance.
 
 Upload a photo of a leaf, and EcoSpray estimates how much of the detected leaf region is damaged, scores the severity, and provides an advisory mixing estimate for the field area and spraying method you choose. A live dashboard tracks results across uploads.
 
@@ -22,10 +26,11 @@ Without MongoDB, local development uses process-local memory. Do not use that mo
 | Layer | Tools |
 |---|---|
 | Backend | Python, Flask, Gunicorn |
+| Disease classification | PyTorch, torchvision, EfficientNet-B0 (38 PlantVillage classes) |
 | Image analysis | OpenCV, NumPy, Pillow |
 | Storage | MongoDB (PyMongo), with in-memory fallback |
-| Frontend | HTML, CSS, JavaScript (Jinja template) |
-| Deployment | Procfile for Railway / Render |
+| Frontend | Static HTML, CSS and JavaScript on Netlify |
+| Deployment | Flask API on Render · frontend on Netlify |
 
 ## Run locally
 
@@ -73,4 +78,4 @@ The script downloads the pretrained EfficientNet weights on its first run, uses 
 
 ## Limitations and safety
 
-Damage detection uses colour thresholds, not a trained model, so lighting, framing, and leaf colour affect results. It is an estimate, not a diagnosis. Pesticide amounts are generic planning values and must be checked against the product label, target crop/pest, and local regulations before use. A natural next step is a CNN or segmentation model trained on labelled leaf-disease data.
+Damage detection uses colour thresholds, not a trained model, so lighting, framing, and leaf colour affect results. It is an estimate, not a diagnosis. Pesticide amounts are generic planning values and must be checked against the product label, target crop/pest, and local regulations before use. The deployed classifier is trained on labelled PlantVillage leaf-disease data; its output is advisory and should be corroborated in the field.
